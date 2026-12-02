@@ -1,175 +1,170 @@
 import os
-from io import StringIO
 from datetime import datetime, timezone
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title='US Macro Intelligence', layout='wide', page_icon='📊')
-# label: FRED ID, frequency, transformation, unit, primary producer
-IND = {
- 'Real GDP growth': ('GDPC1','Q','annualized','%','BEA'),
- 'CPI inflation (YoY)': ('CPIAUCSL','M','yoy','%','BLS'),
- 'CPI inflation (MoM)': ('CPIAUCSL','M','mom','%','BLS'),
- 'Core CPI inflation (YoY)': ('CPILFESL','M','yoy','%','BLS'),
- 'PCE inflation (YoY)': ('PCEPI','M','yoy','%','BEA'),
- 'PCE inflation (MoM)': ('PCEPI','M','mom','%','BEA'),
- 'Core PCE inflation (YoY)': ('PCEPILFE','M','yoy','%','BEA'),
- 'Real consumer spending growth': ('PCEC96','M','mom','%','BEA'),
- 'Personal saving rate': ('PSAVERT','M','level','%','BEA'),
- 'Unemployment rate': ('UNRATE','M','level','%','BLS'),
- 'Nonfarm payroll gains': ('PAYEMS','M','diff','thousand jobs','BLS'),
- 'Federal funds rate': ('DFF','D','level','%','Federal Reserve'),
- '10-year Treasury yield': ('DGS10','D','level','%','Federal Reserve'),
- '2-year Treasury yield': ('DGS2','D','level','%','Federal Reserve'),
- 'Yield curve (10Y minus 2Y)': ('T10Y2Y','D','level','pp','Federal Reserve'),
- 'Retail sales growth': ('RSAFS','M','mom','%','Census'),
- 'Industrial production growth': ('INDPRO','M','mom','%','Federal Reserve'),
- 'Initial jobless claims': ('ICSA','W','level','claims','Department of Labor'),
-}
-FREQ = {'M':'Monthly','Q':'Quarterly','D':'Daily','W':'Weekly'}
-# Direct BEA table mappings use series codes, not mutable row numbers.
-BEA = {'Real GDP growth': ('T10101','Q','A191RL','level'),
-       'PCE inflation (YoY)': ('T20804','M','DPCERG','yoy'),
-       'PCE inflation (MoM)': ('T20804','M','DPCERG','mom'),
-       'Core PCE inflation (YoY)': ('T20804','M','DPCCRG','yoy')}
+st.set_page_config(page_title='US Macro Dashboard', layout='wide')
+st.title('US Macro Intelligence | BEA + BLS')
+st.caption('Direct official agency data only. No third-party data fallback.')
 
-@st.cache_data(ttl=900, show_spinner=False)
-def fred(series_id):
-    r = requests.get('https://fred.stlouisfed.org/graph/fredgraph.csv', params={'id':series_id}, timeout=25)
-    r.raise_for_status()
-    df = pd.read_csv(StringIO(r.text))
-    s = pd.Series(pd.to_numeric(df[series_id], errors='coerce').to_numpy(), index=pd.to_datetime(df.iloc[:,0], errors='coerce'))
-    return s[~s.index.isna()].sort_index(), datetime.now(timezone.utc)
-
-@st.cache_data(ttl=900, show_spinner=False)
-def bea_table(key, table, frequency):
+def secret(name):
     try:
-        r = requests.get('https://apps.bea.gov/api/data/', params={'UserID':key,'method':'GetData','datasetname':'NIPA','TableName':table,'Frequency':frequency,'Year':'ALL','ResultFormat':'JSON'}, timeout=40)
+        return st.secrets.get(name, os.getenv(name, ''))
+    except FileNotFoundError:
+        return os.getenv(name, '')
+
+@st.cache_data(ttl=900, show_spinner=False)
+def bls_data(ids, key, years):
+    end = datetime.now(timezone.utc).year
+    result = {i: {} for i in ids}
+    window = 20 if key else 10
+    for start in range(end-years, end+1, window):
+        body = {'seriesid': list(ids), 'startyear': str(start), 'endyear': str(min(end,start+window-1))}
+        if key: body['registrationkey'] = key
+        r = requests.post('https://api.bls.gov/publicAPI/v2/timeseries/data/' if key else 'https://api.bls.gov/publicAPI/v1/timeseries/data/', json=body, timeout=30)
         r.raise_for_status()
-        rows = r.json()['BEAAPI']['Results']['Data']
-        return pd.DataFrame(rows), datetime.now(timezone.utc)
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        # Never display an exception URL containing the API key.
-        raise ValueError('BEA request unsuccessful; check key activation or service availability.') from None
+        payload = r.json()
+        if payload.get('status') != 'REQUEST_SUCCEEDED':
+            raise ValueError('BLS request failed; check credentials or quota.')
+        for series in payload['Results']['series']:
+            for row in series['data']:
+                p = row['period']
+                if p.startswith('M') and 1 <= int(p[1:]) <= 12:
+                    date = pd.Timestamp(int(row['year']), int(p[1:]), 1)
+                    result[series['seriesID']][date] = row['value']
+    return {i: normalize(rows,'MS') for i,rows in result.items()}
+
+def normalize(rows, freq):
+    s = pd.to_numeric(pd.Series(rows, dtype='object'), errors='coerce').sort_index()
+    if s.empty or s.last_valid_index() is None: return pd.Series(dtype=float)
+    return s.loc[:s.last_valid_index()].asfreq(freq)
+
+@st.cache_data(ttl=900, show_spinner=False)
+def bea_data(table, frequency, key):
+    r = requests.get('https://apps.bea.gov/api/data/', params={'UserID':key,'method':'GetData','datasetname':'NIPA','TableName':table,'Frequency':frequency,'Year':'ALL','ResultFormat':'JSON'}, timeout=45)
+    if not r.ok: raise ValueError(f'BEA HTTP {r.status_code}')
+    payload = r.json()['BEAAPI']['Results']
+    if 'Data' not in payload: raise ValueError('BEA returned no data; verify activated API key and quota.')
+    return pd.DataFrame(payload['Data'])
 
 def bea_series(df, code, freq):
-    df = df.loc[df['SeriesCode'].astype(str).str.strip().eq(code)]
-    if df.empty: raise ValueError('BEA series code not found in returned table.')
-    dates = pd.PeriodIndex(df['TimePeriod'].str.replace('M','-',regex=False), freq=freq).to_timestamp()
-    values = pd.to_numeric(df['DataValue'].astype(str).str.replace(',','',regex=False), errors='coerce')
-    return pd.Series(values.to_numpy(), index=dates).sort_index()
+    rows = df[df['SeriesCode'].astype(str).str.strip() == code]
+    values = {}
+    for row in rows.to_dict('records'):
+        p = str(row['TimePeriod'])
+        if freq=='Q': date = pd.Period(p, freq='Q').start_time
+        else: date = pd.Timestamp(int(p[:4]),int(p.split('M')[1]),1)
+        values[date] = str(row['DataValue']).replace(',','')
+    return normalize(values, 'QS' if freq=='Q' else 'MS')
 
-def transform(raw, freq, method):
-    s = raw.sort_index()
-    if freq in ('M','Q'): s = s.asfreq({'M':'MS','Q':'QS'}[freq])
-    if freq == 'W': s = s.asfreq('7D')
-    if method == 'yoy': return s.pct_change(12, fill_method=None)*100
-    if method == 'mom': return s.pct_change(fill_method=None)*100
-    if method == 'annualized': return ((s/s.shift(1))**4-1)*100
-    if method == 'diff': return s.diff()
-    return s
+# name: agency, series or table/code/frequency, calculation, unit, interpretation family
+BLS = {
+ 'CPI inflation (YoY, NSA)': ('CUUR0000SA0','yoy','%','inflation'),
+ 'CPI inflation (MoM, SA)': ('CUSR0000SA0','mom','%','inflation'),
+ 'Core CPI inflation (YoY, NSA)': ('CUUR0000SA0L1E','yoy','%','inflation'),
+ 'Core CPI inflation (MoM, SA)': ('CUSR0000SA0L1E','mom','%','inflation'),
+ 'Unemployment rate (SA)': ('LNS14000000','level','%','unemployment'),
+ 'Nonfarm payroll gains (SA)': ('CES0000000001','diff','thousand jobs','jobs'),
+ 'Average hourly earnings growth (YoY, SA)': ('CES0500000003','yoy','%','wages'),
+ 'Labor force participation (SA)': ('LNS11300000','level','%','participation'),
+ 'PPI final demand inflation (YoY, NSA)': ('WPUFD4','yoy','%','inflation'),
+}
+BEA = {
+ 'Real GDP growth (annualized QoQ)': ('T10101','A191RL','Q','level','%','growth'),
+ 'PCE inflation (YoY)': ('T20804','DPCERG','M','yoy','%','inflation'),
+ 'PCE inflation (MoM)': ('T20804','DPCERG','M','mom','%','inflation'),
+ 'Core PCE inflation (YoY)': ('T20804','DPCCRG','M','yoy','%','inflation'),
+ 'Core PCE inflation (MoM)': ('T20804','DPCCRG','M','mom','%','inflation'),
+ 'Personal saving rate': ('T20600','A072RC','M','level','%','saving'),
+}
 
-def fmt(v, unit):
-    if pd.isna(v): return 'N/A'
-    return f'{v:,.2f}%' if unit=='%' else f'{v:,.2f} pp' if unit=='pp' else f'{v:,.0f} {unit}'
+def transform(s, method):
+    if method=='level': return s.copy()
+    if method=='diff': return s.diff()
+    return s.pct_change(12 if method=='yoy' else 1, fill_method=None)*100
 
-def commentary(name, current, previous):
-    if pd.isna(current): return 'Latest calculation unavailable: a required observation is missing. No value has been imputed.'
-    if pd.isna(previous): return 'Previous comparable observation unavailable; no directional inference is made.'
-    d = current-previous
-    if abs(d)<1e-9: return 'Unchanged from the comparison period.'
-    up = d>0
-    if 'inflation' in name:
-        return ('Inflation accelerated; persistent price pressure could limit monetary easing.' if up else 'Inflation moderated; positive inflation still means prices are rising over the measured period.') + (' The measured price index fell over the period.' if current<0 else '')
-    if name=='Unemployment rate': return 'Higher unemployment may signal labor market softening.' if up else 'Lower unemployment may indicate a stronger labor market; participation also matters.'
-    if name=='Nonfarm payroll gains': return ('Net job gains. ' if current>0 else 'Net job losses. ' if current<0 else 'No net job change. ') + ('Payroll momentum improved.' if up else 'Payroll momentum weakened.')
-    if 'growth' in name: return ('Activity expanded. ' if current>0 else 'Activity contracted. ' if current<0 else 'Activity was flat. ') + ('Growth accelerated.' if up else 'Growth decelerated.')
-    if 'Treasury yield' in name: return 'Higher yields generally lower existing fixed-rate bond prices, all else equal.' if up else 'Lower yields generally support existing fixed-rate bond prices, all else equal.'
-    if name=='Federal funds rate': return 'Effective overnight rates rose; funding costs may increase.' if up else 'Effective overnight rates fell; funding costs may decrease.'
-    if 'Yield curve' in name: return ('The curve steepened. ' if up else 'The curve flattened. ') + ('The spread remains inverted.' if current<0 else 'The spread is nonnegative.')
-    if 'claims' in name: return 'Claims rose, potentially signaling more layoffs; weekly data are volatile.' if up else 'Claims fell, potentially signaling fewer layoffs; weekly data are volatile.'
-    return 'The saving rate rose, indicating a larger share of disposable income was saved.' if up else 'The saving rate fell, indicating a smaller share of disposable income was saved.'
+def fmt(x, unit):
+    if pd.isna(x): return 'N/A'
+    return f'{x:,.2f}%' if unit=='%' else f'{x:+,.0f} {unit}'
 
-def snapshot(raw, s, freq):
-    date = raw.last_valid_index()
-    if date is None: raise ValueError('No usable observations.')
-    current = s.get(date, float('nan'))
-    if freq=='D':
-        earlier = s.loc[s.index<date].dropna()
-        prevdate = earlier.index[-1] if len(earlier) else None
-    else:
-        prevdate = date - {'M':pd.DateOffset(months=1),'Q':pd.DateOffset(months=3),'W':pd.DateOffset(days=7)}[freq]
-    previous = s.get(prevdate,float('nan'))
-    return date,current,prevdate,previous
+def commentary(now, prev, family):
+    if pd.isna(now): return 'The latest reference period cannot be calculated because a required observation is missing. No older value is substituted.'
+    if pd.isna(prev): return 'Previous reference period unavailable; direction cannot be assessed.'
+    direction = 'rose' if now>prev else 'fell' if now<prev else 'was unchanged'
+    if abs(now-prev)<1e-9: return 'The indicator was unchanged from the preceding period.'
+    up = now>prev
+    texts = {
+      'inflation': ('Price growth accelerated; persistent inflation could limit monetary easing.', 'Price growth moderated; if still positive, prices are rising more slowly.'),
+      'unemployment': ('This may signal softer labor demand.', 'This may indicate stronger labor market conditions; participation also matters.'),
+      'jobs': ('Monthly payroll gains increased, or job losses narrowed.', 'Monthly payroll gains slowed, or job losses deepened.'),
+      'growth': ('Real output growth accelerated, or contraction eased.', 'Real output growth slowed, or contraction deepened.'),
+      'wages': ('Annual nominal wage growth accelerated.', 'Annual nominal wage growth moderated.'),
+      'participation': ('A larger share of the population participates in the labor force.', 'A smaller share of the population participates in the labor force.'),
+      'saving': ('Households saved a larger share of disposable income.', 'Households saved a smaller share of disposable income.')}
+    return f'The indicator {direction}. '+texts[family][0 if up else 1]
 
-st.title('US Macro Intelligence Terminal')
-st.caption('BEA + FRED | Current-vintage economic observations and conditional market commentary')
-try: secret = st.secrets.get('BEA_API_KEY','')
-except FileNotFoundError: secret = ''
 with st.sidebar:
-    st.header('Dashboard settings')
-    key = secret or os.getenv('BEA_API_KEY','')
-    if not key: key = st.text_input('BEA API key (optional)', type='password').strip()
-    direct = st.checkbox('Prefer direct BEA data', value=True, disabled=not bool(key))
-    st.caption('Without a key, all indicators use FRED. Direct BEA is enabled for GDP and selected PCE series.')
-    names = st.multiselect('Economic indicators', list(IND), default=['Real GDP growth','CPI inflation (YoY)','CPI inflation (MoM)','PCE inflation (YoY)','Unemployment rate','Nonfarm payroll gains','Federal funds rate','10-year Treasury yield'])
-    years = st.slider('Historical chart (years)',1,30,5)
-    if st.button('Refresh all data'):
-        fred.clear(); bea_table.clear()
-    st.markdown('[Free BEA key](https://apps.bea.gov/API/signup/index.cfm) · [BEA releases](https://www.bea.gov/news/schedule) · [BLS releases](https://www.bls.gov/schedule/)')
-    st.caption('Cache: 15 minutes. Observation dates are not publication dates.')
-results={}; rows=[]
-with st.spinner('Retrieving economic data...'):
-    for name in names:
-        sid,freq,method,unit,producer=IND[name]
-        source='FRED'; link=f'https://fred.stlouisfed.org/series/{sid}'
-        try:
-            if key and direct and name in BEA:
-                table,bfreq,code,bmethod=BEA[name]
-                try:
-                    df,stamp=bea_table(key,table,bfreq)
-                    raw=bea_series(df,code,bfreq)
-                    if raw.dropna().empty: raise ValueError('Empty BEA series')
-                    method=bmethod; source='BEA direct'; link='https://apps.bea.gov/iTable/'
-                except (ValueError,KeyError,TypeError):
-                    st.warning(f'{name}: direct BEA unavailable; using FRED instead.')
-                    raw,stamp=fred(sid)
-            else: raw,stamp=fred(sid)
-            s=transform(raw,freq,method)
-            date,current,prevdate,previous=snapshot(raw,s,freq)
-            valid=s.loc[s.index<=date].dropna()
-            change=current-previous
-            note=commentary(name,current,previous)
-            results[name]=(raw,s,unit,link,source,stamp,valid)
-            rows.append({'Indicator':name,'Current':current,'Previous':previous,'Change':change,'Unit':unit,'Observation':date.date(),'Previous period':prevdate.date() if prevdate is not None else None,'Source':source,'Producer':producer,'Frequency':FREQ[freq],'Retrieved UTC':stamp.isoformat(),'Commentary':note})
-        except (requests.RequestException,ValueError,KeyError,TypeError,IndexError):
-            st.warning(f'{name}: data unavailable. Try refreshing or visit the original source.')
-if not rows: st.info('Select indicators or check data connectivity.'); st.stop()
-st.subheader('Economic snapshot')
-cols=st.columns(3)
-for i,row in enumerate(rows):
-    name=row['Indicator']; raw,s,unit,link,source,stamp,valid=results[name]
-    change=row['Change']; delta_unit='pp' if unit in ('%','pp') else unit
-    with cols[i%3]:
-        st.metric(name,fmt(row['Current'],unit),None if pd.isna(change) else f'{change:+,.2f} {delta_unit}',delta_color='off')
-        st.caption(f"Previous: {fmt(row['Previous'],unit)} | {row['Observation']} | {source}")
-        if pd.isna(row['Current']) and len(valid): st.warning(f'Latest valid calculation: {fmt(valid.iloc[-1],unit)} ({valid.index[-1]:%Y-%m-%d})')
-        st.markdown(f'[Source data]({link})')
-st.subheader('Economic commentary')
-for row in rows: st.write(f"**{row['Indicator']}** — {row['Commentary']}")
-st.subheader('Comparison table')
-summary=pd.DataFrame(rows)
-st.dataframe(summary.drop(columns=['Commentary']),hide_index=True,use_container_width=True)
-st.download_button('Download economic snapshot CSV',summary.to_csv(index=False),'macro_snapshot.csv','text/csv')
-st.subheader('Historical data explorer')
-name=st.selectbox('Choose indicator',list(results))
-raw,s,unit,link,source,stamp,valid=results[name]
-cutoff=pd.Timestamp.today().normalize()-pd.DateOffset(years=years)
-history=pd.concat([raw.rename('Raw observation'),s.rename('Calculated indicator')],axis=1).loc[cutoff:]
-st.line_chart(history['Calculated indicator'])
-st.caption(f'Unit: {unit} | Retrieved: {stamp:%Y-%m-%d %H:%M} UTC | Missing periods are not filled.')
-with st.expander('Raw observations and calculated data'):
+    st.header('Settings')
+    bea_key=secret('BEA_API_KEY')
+    bls_key=secret('BLS_API_KEY')
+    if not bea_key: st.warning('Add BEA_API_KEY in Streamlit Secrets to enable BEA data.')
+    if not bls_key: st.caption('BLS uses public, unregistered access with lower limits.')
+    years=st.slider('History (years)',2,30,5)
+    selected=st.multiselect('Indicators',list(BEA)+list(BLS),default=['Real GDP growth (annualized QoQ)','CPI inflation (YoY, NSA)','CPI inflation (MoM, SA)','PCE inflation (YoY)','Unemployment rate (SA)','Nonfarm payroll gains (SA)'])
+    if st.button('Refresh official data'):
+        st.cache_data.clear()
+        st.rerun()
+
+raw_bls={}
+ids=tuple(sorted({BLS[n][0] for n in selected if n in BLS}))
+if ids:
+    try: raw_bls=bls_data(ids,bls_key,years+1)
+    except Exception: st.error('BLS retrieval failed. Check network access, key and API quota.')
+records=[]
+histories={}
+notes=[]
+for name in selected:
+    try:
+        if name in BLS:
+            code,method,unit,family=BLS[name]
+            raw=raw_bls.get(code,pd.Series(dtype=float))
+            agency='BLS'; freq='M'; source=f'https://data.bls.gov/timeseries/{code}'
+        else:
+            table,code,freq,method,unit,family=BEA[name]
+            if not bea_key: continue
+            raw=bea_series(bea_data(table,freq,bea_key),code,freq)
+            agency='BEA'; source='https://apps.bea.gov/iTable/?ReqID=19&step=2'
+        if raw.empty: raise ValueError('No observations')
+        s=transform(raw,method)
+        date=raw.last_valid_index(); current=s.loc[date]
+        previous=s.iloc[-2] if len(s)>1 else float('nan')
+        delta=current-previous
+        valid=s.dropna()
+        period=lambda d: str(d.to_period('Q' if freq=='Q' else 'M'))
+        records.append({'Indicator':name,'Agency':agency,'Period':period(date),'Latest':fmt(current,unit),'Previous period':period(s.index[-2]) if len(s)>1 else 'N/A','Previous':fmt(previous,unit),'Change':('N/A' if pd.isna(delta) else f'{delta:+,.2f} '+('pp' if unit=='%' else unit)),'Latest valid period':period(valid.index[-1]) if len(valid) else 'N/A','Latest valid value':fmt(valid.iloc[-1],unit) if len(valid) else 'N/A'})
+        histories[name]=pd.DataFrame({'Raw observation':raw,'Calculated indicator':s}).loc[date-pd.DateOffset(years=years):]
+        notes.append((name,commentary(current,previous,family),source))
+    except Exception:
+        st.warning(f'{name}: official data unavailable. No substitute source used.')
+
+st.subheader('Latest official observations')
+if records:
+    for i in range(0,len(records),3):
+        for col, row in zip(st.columns(3),records[i:i+3]):
+            col.metric(row['Indicator'],row['Latest'],row['Change'],delta_color='off')
+            col.caption(f"{row['Agency']} | {row['Period']} | Previous: {row['Previous']}")
+    summary=pd.DataFrame(records)
+    st.dataframe(summary,hide_index=True,use_container_width=True)
+    st.download_button('Download snapshot CSV',summary.to_csv(index=False),'macro_snapshot.csv','text/csv')
+    st.subheader('Economic commentary')
+    for name,note,source in notes:
+        st.markdown(f'**{name}:** {note} [Official source]({source})')
+    st.subheader('Historical data explorer')
+    name=st.selectbox('Select indicator',list(histories))
+    history=histories[name]
+    st.line_chart(history['Calculated indicator'])
     st.dataframe(history.sort_index(ascending=False))
-st.download_button('Download historical data CSV',history.to_csv(index_label='Date'), 'macro_history.csv','text/csv')
-st.caption('Current-vintage data may be revised. Commentary is rule-based, not a forecast or investment recommendation. Release dates and market expectations are not retrieved.')
+    st.download_button('Download historical CSV',history.to_csv(),'macro_history.csv','text/csv')
+else: st.info('Select indicators and configure BEA credentials if needed.')
+st.caption('Reference periods are not publication dates. Data may be revised. CPI annual rates use unadjusted indexes; monthly rates use seasonally adjusted indexes. Missing periods are preserved. Commentary is rule-based, not a forecast.')
